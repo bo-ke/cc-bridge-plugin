@@ -389,6 +389,27 @@ def _is_busy(pane: str, kind: str = DEFAULT_KIND) -> bool:
     return any(m in pane for m in _kind_spec(kind)["busy"])
 
 
+def _state_option(run, name: str) -> str:
+    """The authoritative busy/idle the in-session hooks write to the @cc_state tmux
+    option (UserPromptSubmit->busy, Stop->idle). Empty when the session has no hooks
+    installed or hasn't run a turn yet — callers then fall back to pane scraping."""
+    try:
+        r = ray.get(run.remote(f"tmux show-option -qv -t {name} @cc_state"), timeout=10)
+        return (r.get("stdout") or "").strip()
+    except Exception:
+        return ""
+
+
+def _busy(run, name: str, kind: str, pane: str = None) -> bool:
+    """Busy state, preferring the hook-written @cc_state option over the brittle
+    pane-marker scrape. @cc_state is version-proof (set by the lifecycle hooks); the
+    scrape is kept only as a fallback for sessions without hooks / not yet active."""
+    state = _state_option(run, name)
+    if state in ("busy", "idle"):
+        return state == "busy"
+    return _is_busy(pane if pane is not None else _capture(run, name, 200), kind)
+
+
 # tmux key names only (Enter, Escape, C-c, M-x, PageUp, F1, BSpace…). `key` is
 # interpolated into a remote tmux command, so anything outside this shape is a
 # caller trying to append a second command.
@@ -558,14 +579,14 @@ def cc_send(node_ip: str, name: str, message: str, wait: bool = False,
         time.sleep(3)
         return {"ok": True, "name": name, "output": _clean(_capture(run, name, 120))}
 
-    # wait mode: poll until CC goes idle (no busy markers) for 2 consecutive checks
+    # wait mode: poll the authoritative @cc_state option until idle for 2 consecutive
+    # checks (scrape fallback for unhooked sessions). The pane is only captured when we
+    # return, not every tick — @cc_state answers "busy?" without reading TUI text.
     deadline = time.time() + timeout
     idle_streak = 0
-    last_pane = ""
     time.sleep(2)  # let CC register the input first
     while time.time() < deadline:
-        pane = _capture(run, name, 200)
-        if _is_busy(pane, kind):
+        if _busy(run, name, kind):
             idle_streak = 0
         else:
             idle_streak += 1
@@ -574,9 +595,8 @@ def cc_send(node_ip: str, name: str, message: str, wait: bool = False,
                     "ok": True,
                     "name": name,
                     "state": "idle",
-                    "output": _clean(pane),
+                    "output": _clean(_capture(run, name, 200)),
                 }
-        last_pane = pane
         time.sleep(2)
 
     return {
@@ -584,7 +604,7 @@ def cc_send(node_ip: str, name: str, message: str, wait: bool = False,
         "name": name,
         "state": "timeout",
         "note": f"still busy after {timeout}s; output is partial",
-        "output": _clean(last_pane),
+        "output": _clean(_capture(run, name, 200)),
     }
 
 
@@ -595,7 +615,7 @@ def cc_read(node_ip: str, name: str, lines: int = 80) -> dict:
         return {"ok": False, "error": f"Session '{name}' not found"}
     pane = _capture(run, name, lines)
     kind = _registered_kind(name)
-    return {"ok": True, "name": name, "kind": kind, "busy": _is_busy(pane, kind), "output": _clean(pane)}
+    return {"ok": True, "name": name, "kind": kind, "busy": _busy(run, name, kind, pane), "output": _clean(pane)}
 
 
 def cc_keys(node_ip: str, name: str, key: str) -> dict:
@@ -632,9 +652,9 @@ def cc_status(node_ip: str, name: str) -> dict:
     )
     proc_alive = "ALIVE" in r["stdout"]
 
-    # 3. Capture pane for busy state
+    # 3. Busy state — prefer @cc_state option, scrape the pane only as fallback
     pane = _capture(run, name, 40)
-    busy = _is_busy(pane, kind)
+    busy = _busy(run, name, kind, pane)
 
     if not proc_alive:
         state = "tmux_only"  # tmux alive but the agent process exited/crashed
@@ -884,19 +904,27 @@ def cc_list(node_ip: str = None, with_summary: bool = True, force: bool = False)
             # command, so hold it to the same regex as caller-supplied names.
             if not name or not SESSION_NAME_RE.match(name):
                 continue
-            pane = ""
-            try:
-                pane = _capture_ip(ip, name, 40)
-            except Exception:
-                pass
             kind = (reg.get(name) or {}).get("kind") or DEFAULT_KIND
+            # Prefer the hook-written @cc_state option; only capture+scrape the pane as a
+            # fallback for sessions without hooks (saves a capture per session per node).
+            try:
+                state = sh(ip, f"tmux show-option -qv -t {name} @cc_state", 10)["stdout"].strip()
+            except Exception:
+                state = ""
+            if state not in ("busy", "idle"):
+                pane = ""
+                try:
+                    pane = _capture_ip(ip, name, 40)
+                except Exception:
+                    pass
+                state = "busy" if _is_busy(pane, kind) else "idle"
             entry = {
                 "name": name, "node_ip": ip,
                 "job_name": facts.get("job_name", ""), "alias": facts.get("alias", ""),
                 "role": (reg.get(name) or {}).get("role", ""),
                 "cwd": (reg.get(name) or {}).get("cwd", ""),
                 "kind": kind,
-                "state": "busy" if _is_busy(pane, kind) else "idle",
+                "state": state,
             }
             if with_summary:
                 entry["summary"] = _summarize(ip, name)
